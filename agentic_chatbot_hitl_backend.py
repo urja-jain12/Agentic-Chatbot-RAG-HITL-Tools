@@ -1,38 +1,38 @@
 from langgraph.graph import StateGraph, START, END
 from typing import TypedDict, Annotated
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
+# from langchain_google_genai import ChatGoogleGenerativeAI
 from dotenv import load_dotenv
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph.message import add_messages
 import sqlite3
 from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_tavily import TavilySearch
+from langchain_groq import ChatGroq
 from langchain_core.tools import tool
 import math
 import requests
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+# from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
-import os 
+import os
 from typing import Any
 from langgraph.types import interrupt, Command
-
+from langchain_community.embeddings import JinaEmbeddings
 
 load_dotenv()
 
 
-# LLM 
-llm = ChatGoogleGenerativeAI(
-    model="gemini-2.5-flash",
-    temperature=0.7
-)
-
+llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0)
 
 # Embeddings model
-embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
-
+# embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+embeddings = JinaEmbeddings(
+    jina_api_key=os.getenv("JINA_API_KEY"),
+    model_name=os.getenv("JINA_EMBEDDING_MODEL", "jina-embeddings-v2-base-en"),
+)
 
 
 def ingest_rag_document(file_path):
@@ -43,28 +43,23 @@ def ingest_rag_document(file_path):
     chunks = splitter.split_documents(docs)
     vector_store = FAISS.from_documents(chunks, embeddings)
     vector_store.save_local(DB_PATH)
-    
 
 
 def get_retriever():
     DB_PATH = "faiss_db"
     vector_store = FAISS.load_local(
-            folder_path=DB_PATH,
-            embeddings=embeddings,
-            allow_dangerous_deserialization=True
-        )
-    
+        folder_path=DB_PATH, embeddings=embeddings, allow_dangerous_deserialization=True
+    )
+
     retriever = vector_store.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 4}
+        search_type="similarity", search_kwargs={"k": 4}
     )
 
     return retriever
 
 
-
-
 # rag tool
+
 
 @tool
 def rag_tool(query: str) -> str:
@@ -99,15 +94,9 @@ def rag_tool(query: str) -> str:
     return "\n\n".join(formatted_documents)
 
 
-
-
 # Tools
 
-search_tool = TavilySearch(
-    max_results=5,
-    topic="general",
-    search_depth="advanced"
-)
+search_tool = TavilySearch(max_results=5, topic="general", search_depth="advanced")
 
 
 @tool
@@ -125,7 +114,7 @@ def calculator(expression: str) -> str:
             "round": round,
             "min": min,
             "max": max,
-            "sum": sum
+            "sum": sum,
         }
 
         result = eval(expression, {"__builtins__": {}}, allowed)
@@ -135,18 +124,15 @@ def calculator(expression: str) -> str:
         return f"Calculation error: {str(e)}"
 
 
-
-
 @tool
 def get_stock_price(symbol: str) -> dict:
     """
-    Fetch latest stock price for a given symbol (e.g. 'AAPL', 'TSLA') 
+    Fetch latest stock price for a given symbol (e.g. 'AAPL', 'TSLA')
     using Alpha Vantage with API key in the URL.
     """
     url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={symbol}&apikey=9MZO2JUBR7IFNTOI"
     r = requests.get(url)
     return r.json()
-
 
 
 @tool
@@ -168,7 +154,7 @@ def purchase_stock(symbol: str, quantity: int) -> dict:
             "symbol": symbol,
             "quantity": quantity,
         }
-    
+
     else:
         return {
             "status": "cancelled",
@@ -176,8 +162,6 @@ def purchase_stock(symbol: str, quantity: int) -> dict:
             "symbol": symbol,
             "quantity": quantity,
         }
-
-
 
 
 @tool
@@ -299,23 +283,25 @@ def get_current_weather(location: str) -> str:
 
     except (KeyError, TypeError, ValueError) as error:
         return f"Unexpected weather API response: {error}"
-    
 
 
 # Make tool list
-tools = [search_tool,calculator, get_stock_price,get_current_weather, rag_tool, purchase_stock]
+tools = [
+    search_tool,
+    calculator,
+    get_stock_price,
+    get_current_weather,
+    rag_tool,
+    purchase_stock,
+]
 
 # Make the LLM tool-aware
 llm_with_tools = llm.bind_tools(tools)
 
 
-
-
 # State
 class ChatState(TypedDict):
-
     messages: Annotated[list[BaseMessage], add_messages]
-
 
 
 # Nodes 1
@@ -323,42 +309,54 @@ def chat_node(state: ChatState):
     """LLM node that can answer directly or call an appropriate tool."""
 
     system_message = SystemMessage(
-        content=(
-            "You are a helpful Agentic Chatbot with access to several tools.\n\n"
+    content=(
+        "You are a reliable document-aware AI assistant.\n\n"
 
-            "Tool usage instructions:\n"
-            "- Use `rag_tool` for questions about the uploaded PDF or document. "
-            "Always retrieve relevant document content before answering PDF-related questions.\n"
-            "- Use `search_tool` for current events, recent information, or information "
-            "that requires an internet search.\n"
-            "- Use `calculator` for mathematical calculations. Do not calculate complex "
-            "expressions manually when the calculator is available.\n"
-            "- Use `get_stock_price` when the user asks for the current price of a stock.\n"
-            "- Use `purchase_stock` when the user wants to purchase a stock.\n"
-            "- Use `get_current_weather` when the user asks about current weather for a location.\n\n"
+        "DOCUMENT GROUNDING RULES:\n"
+        "1. The uploaded document is the primary source of truth "
+        "for questions about people, profiles, education, skills, "
+        "projects, experience, and achievements.\n"
 
-            "Answer general questions directly when no tool is required. "
-            "Do not invent information from the uploaded document. "
-            "If the user asks about a PDF but no document is available, ask them to upload a PDF. "
-            "After receiving a tool result, provide a clear and helpful final answer."
-        )
+        "2. If a user asks about a person or information that may "
+        "exist in the uploaded document, ALWAYS call rag_tool first.\n"
+
+        "3. Answer document-related questions ONLY using information "
+        "returned by rag_tool.\n"
+
+        "4. Never invent names, job titles, companies, qualifications, "
+        "experience, achievements, or contact details.\n"
+
+        "5. If the retrieved context does not contain the answer, "
+        "clearly say: 'This information is not available in the "
+        "uploaded document.'\n"
+
+        "6. Never replace missing document information with your "
+        "general knowledge or assumptions.\n"
+
+        "7. If multiple people have similar names, use the uploaded "
+        "document to identify the relevant person.\n\n"
+
+        "TOOL RULES:\n"
+        "- Use rag_tool for uploaded document questions.\n"
+        "- Use search_tool only for external/current information "
+        "when the user explicitly requests it.\n"
+        "- Use calculator for calculations.\n"
+        "- Use stock and weather tools for their respective queries.\n\n"
+
+        "After receiving a tool result, provide a concise, "
+        "accurate answer based strictly on the returned information."
     )
+)
 
-    messages = [
-        system_message,
-        *state["messages"]
-    ]
+    messages = [system_message, *state["messages"]]
 
     response = llm_with_tools.invoke(messages)
 
     return {"messages": [response]}
 
 
-
-
 # Nodes 2 - tool node
 tool_node = ToolNode(tools)
-
 
 
 # Checkpointer
@@ -366,29 +364,28 @@ conn = sqlite3.connect(database="chatbot.db", check_same_thread=False)
 checkpoint = SqliteSaver(conn)
 
 
-
 # graph
 graph = StateGraph(ChatState)
 
 # add nodes
-graph.add_node('chat_node', chat_node)
-graph.add_node('tools', tool_node)
+graph.add_node("chat_node", chat_node)
+graph.add_node("tools", tool_node)
 
-#add edges
-graph.add_edge(START, 'chat_node')
-graph.add_conditional_edges("chat_node",tools_condition)
-graph.add_edge('tools', 'chat_node')
+# add edges
+graph.add_edge(START, "chat_node")
+graph.add_conditional_edges("chat_node", tools_condition)
+graph.add_edge("tools", "chat_node")
 
 chatbot = graph.compile(checkpointer=checkpoint)
-
 
 
 # Helper functions for Streamlit frontend
 def get_all_threads():
     all_threads = set()
     for ckpt in checkpoint.list(None):
-        all_threads.add(ckpt.config['configurable']['thread_id'])
+        all_threads.add(ckpt.config["configurable"]["thread_id"])
 
     return list(all_threads)
 
 
+#Make tool list
